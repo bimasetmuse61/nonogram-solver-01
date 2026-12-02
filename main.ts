@@ -19,8 +19,8 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Work budget per puzzle, counted in search nodes (never in wall time,
 // so two executions always write identical bytes).
-const NODE_BUDGET_SMALL = 4000;   // max side < 35
-const NODE_BUDGET_LARGE = 20000;  // max side >= 35
+const NODE_BUDGET_SMALL = 2000;   // max side < 35
+const NODE_BUDGET_LARGE = 100;    // max side >= 35 (search is futile there; give up fast)
 const COUNT_CAP = 4096;           // placement counts above this are "many"
 const ENUM_LIMIT = 512;           // enumerate a line's placements only up to this
 
@@ -44,7 +44,49 @@ function makeLineSolver(maxN, maxK) {
   const prob = new Float64Array(maxN);
   const PROB_CAP = 1e12;
 
-  function solve(cells, clue) {
+  // Shared forced-cell computation from pref/suff. Returns the result
+  // object; count/logCount/prob filled in by the caller when known.
+  function finish(cells, clue, n, k, st, blockFits, count, logCount) {
+    for (let c = 0; c < n; c++) { forced[c] = 0; canFill[c] = 0; }
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      for (let s = 0; s + len <= n; s++) good[s] = 0;
+      for (let s = 0; s + len <= n; s++) {
+        if (!blockFits(s, s + len)) continue;
+        if (s > 0 && cells[s - 1] === 1) continue;
+        const pi = s === 0 ? 0 : s - 1;
+        if (!pref[pi * st + j]) continue;
+        const e = s + len;
+        if (j === k - 1) {
+          if (suff[e * st + k]) good[s] = 1;
+        } else if (e < n && cells[e] !== 1 && suff[(e + 1) * st + j + 1]) {
+          good[s] = 1;
+        }
+      }
+      goodPref[0] = 0;
+      for (let s = 0; s <= n; s++) goodPref[s + 1] = goodPref[s] + (good[s] || 0);
+      for (let c = 0; c < n; c++) {
+        if (canFill[c]) continue;
+        const lo = Math.max(0, c - len + 1);
+        const hi = Math.min(c, n - len);
+        if (hi >= lo && goodPref[hi + 1] - goodPref[lo] > 0) canFill[c] = 1;
+      }
+    }
+    for (let c = 0; c < n; c++) {
+      if (cells[c] !== 0) continue;
+      let canEmpty = false;
+      for (let j = 0; j <= k; j++) {
+        if (pref[c * st + j] && suff[(c + 1) * st + j]) { canEmpty = true; break; }
+      }
+      if (canFill[c] && !canEmpty) forced[c] = 1;
+      else if (canEmpty && !canFill[c]) forced[c] = 2;
+    }
+    return { ok: true, count, forced, prob, logCount };
+  }
+
+  // mode 0: forced cells only; mode 1: + placement count;
+  // mode 2: + per-cell fill probabilities and log-count.
+  function solve(cells, clue, mode) {
     const n = cells.length;
     const k = clue.length;
     const st = k + 1;
@@ -95,7 +137,8 @@ function makeLineSolver(maxN, maxK) {
         suff[i * st + j] = ok;
       }
     }
-    // Placement count (capped).
+    if (mode === 0) return finish(cells, clue, n, k, st, blockFits, 0, 0);
+    // Placement count (capped at COUNT_CAP).
     for (let i = 0; i <= n; i++) for (let j = 0; j <= k; j++) cnt[i * st + j] = 0;
     cnt[0] = 1;
     for (let i = 1; i <= n; i++) {
@@ -107,9 +150,9 @@ function makeLineSolver(maxN, maxK) {
         let c = 0;
         if (cells[i - 1] !== 1) c += cnt[(i - 1) * st + j];
         if (i >= len) {
-          const s = i - len;
-          if (blockFits(s, i) && (s === 0 || cells[s - 1] !== 1)) {
-            const pi = s === 0 ? 0 : s - 1;
+          const s2 = i - len;
+          if (blockFits(s2, i) && (s2 === 0 || cells[s2 - 1] !== 1)) {
+            const pi = s2 === 0 ? 0 : s2 - 1;
             c += cnt[pi * st + j - 1];
           }
         }
@@ -117,6 +160,7 @@ function makeLineSolver(maxN, maxK) {
       }
     }
     const count = cnt[n * st + k];
+    if (mode === 1) return finish(cells, clue, n, k, st, blockFits, count, 0);
     // Forward/backward placement counts (capped) for per-cell fill
     // probabilities, used to pick branch cells and order placements.
     for (let i = 0; i <= n; i++) for (let j = 0; j <= k; j++) cntPref[i * st + j] = 0;
@@ -185,43 +229,7 @@ function makeLineSolver(maxN, maxK) {
         prob[c] = Math.min(1, Math.max(0, filled / totalProb));
       }
     }
-    // Forced cells.
-    for (let c = 0; c < n; c++) { forced[c] = 0; canFill[c] = 0; }
-    // canFill: block j starting at s is viable in some full placement.
-    for (let j = 0; j < k; j++) {
-      const len = clue[j];
-      for (let s = 0; s + len <= n; s++) good[s] = 0;
-      for (let s = 0; s + len <= n; s++) {
-        if (!blockFits(s, s + len)) continue;
-        if (s > 0 && cells[s - 1] === 1) continue;
-        const pi = s === 0 ? 0 : s - 1;
-        if (!pref[pi * st + j]) continue;
-        const e = s + len;
-        if (j === k - 1) {
-          if (suff[e * st + k]) good[s] = 1;
-        } else if (e < n && cells[e] !== 1 && suff[(e + 1) * st + j + 1]) {
-          good[s] = 1;
-        }
-      }
-      goodPref[0] = 0;
-      for (let s = 0; s <= n; s++) goodPref[s + 1] = goodPref[s] + (good[s] || 0);
-      for (let c = 0; c < n; c++) {
-        if (canFill[c]) continue;
-        const lo = Math.max(0, c - len + 1);
-        const hi = Math.min(c, n - len);
-        if (hi >= lo && goodPref[hi + 1] - goodPref[lo] > 0) canFill[c] = 1;
-      }
-    }
-    for (let c = 0; c < n; c++) {
-      if (cells[c] !== 0) continue;
-      let canEmpty = false;
-      for (let j = 0; j <= k; j++) {
-        if (pref[c * st + j] && suff[(c + 1) * st + j]) { canEmpty = true; break; }
-      }
-      if (canFill[c] && !canEmpty) forced[c] = 1;
-      else if (canEmpty && !canFill[c]) forced[c] = 2;
-    }
-    return { ok: true, count, forced, prob, logCount };
+    return finish(cells, clue, n, k, st, blockFits, count, logCount);
   }
   return { solve };
 }
@@ -289,7 +297,7 @@ function solvePuzzle(width, height, rowClues, colClues) {
         if (!rowQ[r]) continue;
         rowQ[r] = 0;
         for (let c = 0; c < W; c++) lineBuf[c] = grid[r * W + c];
-        const res = ls.solve(lineBuf.subarray(0, W), rowClues[r]);
+        const res = ls.solve(lineBuf.subarray(0, W), rowClues[r], 0);
         if (!res.ok) return -1;
         for (let c = 0; c < W; c++) {
           if (res.forced[c] && grid[r * W + c] === 0) {
@@ -303,7 +311,7 @@ function solvePuzzle(width, height, rowClues, colClues) {
         if (!colQ[c]) continue;
         colQ[c] = 0;
         for (let r = 0; r < H; r++) lineBuf[r] = grid[r * W + c];
-        const res = ls.solve(lineBuf.subarray(0, H), colClues[c]);
+        const res = ls.solve(lineBuf.subarray(0, H), colClues[c], 0);
         if (!res.ok) return -1;
         for (let r = 0; r < H; r++) {
           if (res.forced[r] && grid[r * W + c] === 0) {
@@ -327,7 +335,6 @@ function solvePuzzle(width, height, rowClues, colClues) {
     // Pick the line with the fewest placements (>1) among lines that
     // still have unknown cells.
     let bestCount = Infinity;
-    let bestLog = Infinity;
     let bestIsRow = true;
     let bestIdx = -1;
     let bestCells = null;
@@ -340,12 +347,11 @@ function solvePuzzle(width, height, rowClues, colClues) {
         if (lineBuf[c] === 0) unknown = true;
       }
       if (!unknown) continue;
-      const res = ls.solve(lineBuf.subarray(0, W), rowClues[r]);
+      const res = ls.solve(lineBuf.subarray(0, W), rowClues[r], 1);
       if (!res.ok) return null;
-      if (res.logCount < bestLog) {
-        bestLog = res.logCount; bestCount = res.count; bestIsRow = true; bestIdx = r;
+      if (res.count < bestCount) {
+        bestCount = res.count; bestIsRow = true; bestIdx = r;
         bestCells = lineBuf.slice(0, W); bestClue = rowClues[r];
-        bestProb = res.prob.slice(0, W);
         if (bestCount <= 2) break;
       }
     }
@@ -357,17 +363,17 @@ function solvePuzzle(width, height, rowClues, colClues) {
           if (lineBuf[r] === 0) unknown = true;
         }
         if (!unknown) continue;
-        const res = ls.solve(lineBuf.subarray(0, H), colClues[c]);
+        const res = ls.solve(lineBuf.subarray(0, H), colClues[c], 1);
         if (!res.ok) return null;
-        if (res.logCount < bestLog) {
-          bestLog = res.logCount; bestCount = res.count; bestIsRow = false; bestIdx = c;
+        if (res.count < bestCount) {
+          bestCount = res.count; bestIsRow = false; bestIdx = c;
           bestCells = lineBuf.slice(0, H); bestClue = colClues[c];
-          bestProb = res.prob.slice(0, H);
           if (bestCount <= 2) break;
         }
       }
     }
     if (bestIdx < 0) return null;
+    bestProb = ls.solve(bestCells, bestClue, 2).prob.slice();
     if (bestCount <= ENUM_LIMIT) {
       const placements = enumeratePlacements(bestCells, bestClue);
       // Most probable placement first (log-likelihood under the line's
